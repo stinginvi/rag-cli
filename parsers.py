@@ -1,9 +1,11 @@
 """把各种格式的文档解析成纯文本。
 
 原则：解析这一步只负责「尽量不丢」，不做切分。
+清洗统一在 parse() 的出口做一次，各 parse_x 只管提取。
 """
 
 import logging
+import re
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -27,48 +29,73 @@ def parse(path: Path) -> str:
     if not path.exists():
         raise ParseError(f"文件不存在：{path}")
 
-    # TODO（Day 1）：按扩展名选解析器，最后统一过一遍 clean()
-    #   .pdf          -> parse_pdf(path)
-    #   .docx         -> parse_docx(path)
-    #   .html / .htm  -> parse_html(path)
-    #   .md / .txt    -> parse_text(path)
-    raise NotImplementedError("parse 待实现")
+    if suffix == ".pdf":
+        text = parse_pdf(path)
+    elif suffix == ".docx":
+        text = parse_docx(path)
+    elif suffix in (".html", ".htm"):
+        text = parse_html(path)
+    else:                      # .md / .txt
+        text = parse_text(path)
+
+    return clean(text)         # 所有格式统一在这里洗一遍
 
 
 def parse_pdf(path: Path) -> str:
     """PDF 只有字符坐标，没有段落。extract_text() 可能返回 None。"""
-    # TODO（Day 1）：PdfReader(path).pages 逐页 extract_text()
-    #   扫出来的文本长度接近 0 时，抛 ParseError 提示「可能是扫描件」
-    raise NotImplementedError("parse_pdf 待实现")
+    reader = PdfReader(path)
+    pages = [page.extract_text() or "" for page in reader.pages]
+    text = "\n".join(pages)
+
+    # 扫描件没有文本层，extract_text() 会返回空串，不能当成正常结果
+    if len(text.strip()) < 10:
+        raise ParseError("提取不到文字，可能是扫描件，需要先做 OCR")
+    return text
 
 
 def parse_docx(path: Path) -> str:
     """Word 正文在 paragraphs，表格不在里面，要单独遍历 doc.tables。"""
-    # TODO（Day 1）：段落和表格单元格都要，按阅读顺序拼起来
-    raise NotImplementedError("parse_docx 待实现")
+    doc = Document(path)
+    parts = [p.text for p in doc.paragraphs]
+
+    for table in doc.tables:
+        for row in table.rows:
+            parts.append("\t".join(cell.text for cell in row.cells))
+
+    return "\n".join(parts)
 
 
 def parse_html(path: Path) -> str:
     """HTML 先删掉 script / style / nav / footer，再取文本。"""
-    # TODO（Day 1）：BeautifulSoup(..., "html.parser")，噪音标签用 decompose()
-    raise NotImplementedError("parse_html 待实现")
+    soup = BeautifulSoup(path.read_text(encoding="utf-8"), "html.parser")
+    for tag in soup(["script", "style", "nav", "footer"]):
+        tag.decompose()
+    return soup.get_text(separator="\n")
 
 
 def parse_text(path: Path) -> str:
     """Markdown / TXT：先试 utf-8，失败退回 gb18030。"""
-    # TODO（Day 1）：两种编码依次尝试，都失败就用 errors="replace" 兜底
-    raise NotImplementedError("parse_text 待实现")
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return path.read_text(encoding=encoding)
+        except UnicodeDecodeError:
+            logger.warning("%s 不是 %s 编码，换下一个", path.name, encoding)
+
+    # 两种都不行，至少别崩，坏字节会变成 �
+    logger.warning("%s 编码无法识别，用替换模式读取", path.name)
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def clean(text: str) -> str:
     """修噪音，不改语义。
 
     只处理：控制字符、行尾空格、连续空行。
-    不要删换行——PDF 提取出的断行后面切分还要用。
+    不要删单个换行——PDF 提取出的断行后面切分还要用。
     """
-    # TODO（Day 1）：
-    #   1. 去掉 \x00 一类控制字符
-    #   2. 行尾空格：re.sub(r"[ \t]+\n", "\n", text)
-    #   3. 连续空行压成一个：re.sub(r"\n{3,}", "\n\n", text)
-    #   4. strip()
-    raise NotImplementedError("clean 待实现")
+    # 1. 控制字符：\x00-\x1f 里除了 \t \n \r 都不要
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    # 2. 行尾的空格和制表符
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    # 3. 三个以上连续换行压成两个（空行最多留一个）
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
